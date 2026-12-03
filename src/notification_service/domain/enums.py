@@ -115,6 +115,13 @@ REDACTED = "******"
 # Inbound replies that opt a phone out of marketing (compared after strip + casefold).
 STOP_WORDS = frozenset({"stop", "stop all", "unsubscribe", "stop promotions"})
 
+# Takeaway order ref ``<store code>-<device bill no>`` (e.g. ``SGTVL-01-000013``), matched
+# case-insensitively and stored upper-case. ``PICKUP_REF_RE`` finds one inside a guest's message;
+# ``PICKUP_REF_FULL_RE`` validates the ``ref`` of a READY queue message.
+_PICKUP_REF = r"[A-Za-z0-9][A-Za-z0-9_]{0,19}-[0-9]{2}-[0-9]{6}"
+PICKUP_REF_RE = re.compile(rf"\b({_PICKUP_REF})\b")
+PICKUP_REF_FULL_RE = rf"^{_PICKUP_REF}$"
+
 
 def is_e164(phone: str) -> bool:
     return bool(_E164.match(phone))

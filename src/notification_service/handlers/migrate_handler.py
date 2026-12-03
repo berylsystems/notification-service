@@ -7,7 +7,8 @@ non-superuser ``sg_notify`` role and grants it:
 * SELECT + INSERT only on the append-only ``customer_consent`` (UPDATE/DELETE explicitly revoked;
   a trigger blocks them for every role too),
 * CRUD on the non-RLS cross-tenant index tables (``message_ref``, ``customer_phone_ref``,
-  ``inbound_event``, ``campaign_due``; ids only).
+  ``inbound_event``, ``campaign_due``; ids only) and the platform-level ``pickup_request``
+  (ref + phone of a takeaway "tell me when it's ready" request; no message text).
 
 It reads no other service's tables (``tenant`` is referenced by FK only, checked as the owner).
 
@@ -32,7 +33,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 _OWN_TABLES = "customer, wa_template, message, campaign, tenant_notify_settings"
 _APPEND_ONLY_TABLES = "customer_consent"
-_INDEX_TABLES = "message_ref, customer_phone_ref, inbound_event, campaign_due"
+_INDEX_TABLES = "message_ref, customer_phone_ref, inbound_event, campaign_due, pickup_request"
 
 
 def grant_statements(app_user: str) -> list[str]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -104,6 +105,18 @@ def send_msg(tenant_id: UUID, to: str, purpose: str = "BILL", **extra: Any) -> d
     }
     msg.update(extra)
     return msg
+
+
+def ready_msg(tenant_id: UUID, ref: str, store_name: str = "Shanmuga Gounder") -> dict[str, Any]:
+    return {
+        "v": 1,
+        "type": "READY",
+        "tenant_id": str(tenant_id),
+        "outlet_id": str(uuid4()),
+        "ticket_id": str(uuid4()),
+        "ref": ref,
+        "store_name": store_name,
+    }
 
 
 def consent_msg(tenant_id: UUID, to: str, status: str = "OPTED_IN", **extra: Any) -> dict[str, Any]:
@@ -243,7 +256,10 @@ def meta_status(provider_msg_id: str, status: str, ts: int = 1_763_200_000) -> d
     }
 
 
-def meta_inbound(from_e164: str, body: str, msg_id: str | None = None) -> dict[str, Any]:
+def meta_inbound(
+    from_e164: str, body: str, msg_id: str | None = None, ts: int | None = None
+) -> dict[str, Any]:
+    """An inbound text webhook; ``ts`` (epoch seconds) defaults to now."""
     return {
         "object": "whatsapp_business_account",
         "entry": [
@@ -258,7 +274,7 @@ def meta_inbound(from_e164: str, body: str, msg_id: str | None = None) -> dict[s
                                 {
                                     "from": from_e164.lstrip("+"),
                                     "id": msg_id or f"wamid.in.{uuid4().hex}",
-                                    "timestamp": "1763200000",
+                                    "timestamp": str(ts if ts is not None else int(time.time())),
                                     "type": "text",
                                     "text": {"body": body},
                                 }

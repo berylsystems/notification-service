@@ -20,6 +20,14 @@ first transition out of QUEUED.
 
 CONSENT: upsert the customer and append the consent change if it differs from the current state.
 
+READY (takeaway order ready): every ``pickup_request`` for the (upper-cased) ref received within
+the last 24 hours and not yet notified gets a free-form text (inside the guest's 24-hour window;
+never a paid template). Each row is locked ``FOR UPDATE`` and re-checked (``notified_at IS NULL``)
+before the send, and ``notified_at`` + ``tenant_id`` are set in the same transaction, so a
+redelivered READY never double-sends. No matching request -> logged and acked (SKIPPED). A
+permanent provider error marks the row handled (logged as failed); a transient one leaves it
+un-notified and re-raises after the other rows, so SQS redelivers to just that guest.
+
 Logs never contain a full phone number or an OTP: phones are masked (``+91******3210``).
 """
 
@@ -30,11 +38,11 @@ from typing import Any
 from uuid import UUID
 
 from aws_lambda_powertools import Logger
-from sg_commons.db import tenant_session
+from sg_commons.db import admin_session, tenant_session
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
-from ..domain.contract import ConsentMessage, SendMessage, parse_message
+from ..domain.contract import ConsentMessage, ReadyMessage, SendMessage, parse_message
 from ..domain.enums import (
     ConsentStatus,
     MessageStatus,
@@ -69,7 +77,77 @@ def handle(engine: Engine, provider: WhatsAppProvider, body: dict[str, Any]) -> 
     if isinstance(msg, ConsentMessage):
         apply_consent(engine, msg)
         return "CONSENT"
+    if isinstance(msg, ReadyMessage):
+        return notify_ready(engine, provider, msg).value
     return send(engine, provider, msg).value
+
+
+# =============================================================================================
+# READY (takeaway pickup)
+# =============================================================================================
+
+READY_TEXT = "Your order {ref} at {store} is ready for pickup."
+_PICKUP_OPEN = "ref = :ref AND notified_at IS NULL AND received_at >= now() - interval '24 hours'"
+
+
+def notify_ready(engine: Engine, provider: WhatsAppProvider, msg: ReadyMessage) -> MessageStatus:
+    ref = msg.ref.upper()
+    log = {"ref": ref, "tenant_id": str(msg.tenant_id), "ticket_id": str(msg.ticket_id)}
+    with admin_session(engine) as s:
+        ids = list(
+            s.execute(
+                text(
+                    f"SELECT id FROM pickup_request WHERE {_PICKUP_OPEN} ORDER BY received_at DESC"
+                ),
+                {"ref": ref},
+            ).scalars()
+        )
+    if not ids:
+        logger.info("ready: no pickup request within 24 h; skipped", extra=log)
+        return MessageStatus.SKIPPED
+
+    body = READY_TEXT.format(ref=ref, store=msg.store_name.strip())
+    sent = failed = 0
+    transient: TransientProviderError | None = None
+    for request_id in ids:
+        with admin_session(engine) as s:
+            row = s.execute(
+                text(f"SELECT phone_e164 FROM pickup_request WHERE id = :id AND {_PICKUP_OPEN} "
+                     "FOR UPDATE"),
+                {"id": request_id, "ref": ref},
+            ).first()  # fmt: skip
+            if row is None:  # a concurrent delivery got there first
+                continue
+            phone = str(row[0])
+            try:
+                provider.send_text(phone, body)
+            except TransientProviderError as exc:
+                transient = exc
+                logger.warning(
+                    "ready: transient provider error",
+                    extra={**log, "phone": mask_phone(phone), "code": exc.code},
+                )
+                continue
+            except PermanentProviderError as exc:
+                failed += 1
+                logger.warning("ready: permanent provider error",
+                               extra={**log, "phone": mask_phone(phone),
+                                      "error": str(exc)[:200]})  # fmt: skip
+            else:
+                sent += 1
+                logger.info("ready: sent", extra={**log, "phone": mask_phone(phone)})
+            s.execute(
+                text(
+                    "UPDATE pickup_request SET notified_at = now(), tenant_id = :tid WHERE id = :id"
+                ),
+                {"tid": msg.tenant_id, "id": request_id},
+            )
+
+    if transient is not None:
+        raise transient  # SQS redelivers; rows already notified are not re-sent
+    if sent:
+        return MessageStatus.SENT
+    return MessageStatus.FAILED if failed else MessageStatus.SKIPPED
 
 
 # =============================================================================================

@@ -20,7 +20,8 @@ order-service / user-service / inventory-service / campaign scheduler ─▶ SQS
                                                          │  batch 10, reserved concurrency 5
                                                          ▼
                                            sender Lambda ─▶ WhatsAppProvider (meta | fake | …)
-provider webhooks ─▶ POST /webhooks/whatsapp/{provider}  (statuses forward-only, STOP → opt-out)
+provider webhooks ─▶ POST /webhooks/whatsapp/{provider}  (statuses forward-only, STOP → opt-out,
+                                                         takeaway order ref → pickup request)
 EventBridge rate(1 min) ─▶ scheduler Lambda (due campaigns → PROMO SEND messages, pages of 500)
 ```
 
@@ -33,7 +34,7 @@ Errors are RFC 7807. Lists use cursors: `?cursor=&limit=` returns `{items, next_
 | Route | Auth | Notes |
 |---|---|---|
 | `GET /webhooks/whatsapp/{provider}` | verify token | Meta handshake: echoes `hub.challenge` (text/plain) |
-| `POST /webhooks/whatsapp/{provider}` | `X-Hub-Signature-256` | HMAC-SHA256 of the raw body with `app_secret`, compared in constant time. Handles statuses and inbound STOP. |
+| `POST /webhooks/whatsapp/{provider}` | `X-Hub-Signature-256` | HMAC-SHA256 of the raw body with `app_secret`, compared in constant time. Handles statuses, inbound STOP and inbound takeaway order refs (pickup requests). |
 | `GET /notify/messages?purpose=&status=&outlet_id=&campaign_id=&from=&to=` | `notify:read` | message log. OTP params appear as `******`. |
 | `GET /notify/customers?consent=OPTED_IN\|OPTED_OUT\|NONE&phone=` | `notify:read` | customers with their latest consent |
 | `GET /notify/customers/{id}` | `notify:read` | consent history, newest first |
@@ -84,6 +85,11 @@ scheduler. They use small **non-RLS index tables that hold only ids**:
 | `campaign_due` | campaign → tenant, due time, 5-minute lease | the scheduler (`FOR UPDATE SKIP LOCKED`) |
 
 After a lookup, every write happens in a tenant-scoped session.
+
+**`pickup_request`** (platform-level, no RLS) is the one exception that holds a phone number:
+an inbound message quoting a takeaway order ref carries only the phone and the text, so the
+tenant is unknown until the `READY` queue message arrives (then `tenant_id` is filled). It holds
+ref, E.164 phone and timestamps, never the message text. See `docs/NOTIFY_CONTRACT.md` (`READY`).
 
 **Why not a SECURITY DEFINER function?** On Aurora the table owner is not a superuser, and
 `FORCE ROW LEVEL SECURITY` applies to the owner too. A definer function would still see nothing

@@ -1,9 +1,11 @@
 """The SQS ``sg-notify-send`` message contract (v1). See ``docs/NOTIFY_CONTRACT.md``.
 
-Two message types, discriminated by ``type`` (absent = ``SEND`` for leniency):
+Three message types, discriminated by ``type`` (absent = ``SEND`` for leniency):
 
-* ``SEND``    -- send one template message (BILL / PROMO / OTP).
+* ``SEND``    -- send one template message (BILL / PROMO / OTP / STAFF).
 * ``CONSENT`` -- upsert a customer and append a marketing-consent change.
+* ``READY``   -- a takeaway order is ready: free-form text to every guest who asked for it by
+  WhatsApp (quoting ``ref``) within the last 24 hours; nobody asked -> nothing is sent.
 
 Unknown fields are ignored (producers can add fields before the consumer knows them); a ``v``
 other than 1 is rejected.
@@ -16,7 +18,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .enums import E164_RE, TEMPLATE_CODE_RE, ConsentSource, ConsentStatus, Purpose
+from .enums import (
+    E164_RE,
+    PICKUP_REF_FULL_RE,
+    TEMPLATE_CODE_RE,
+    ConsentSource,
+    ConsentStatus,
+    Purpose,
+)
 
 Phone = str
 
@@ -61,8 +70,25 @@ class ConsentMessage(_Msg):
     note: str | None = Field(default=None, max_length=300)
 
 
-def parse_message(body: dict[str, Any]) -> SendMessage | ConsentMessage:
+class ReadyMessage(_Msg):
+    v: Literal[1]
+    type: Literal["READY"]
+    tenant_id: UUID
+    outlet_id: UUID | None = None
+    ticket_id: UUID
+    # ``<store code>-<device bill no>``, e.g. ``SGTVL-01-000013``; matched case-insensitively.
+    ref: str = Field(pattern=PICKUP_REF_FULL_RE, max_length=40)
+    store_name: str = Field(min_length=1, max_length=200)
+
+
+QueueMessage = SendMessage | ConsentMessage | ReadyMessage
+
+
+def parse_message(body: dict[str, Any]) -> QueueMessage:
     """Validate one queue message body (raises ``pydantic.ValidationError``)."""
-    if body.get("type", "SEND") == "CONSENT":
+    kind = body.get("type", "SEND")
+    if kind == "CONSENT":
         return ConsentMessage.model_validate(body)
+    if kind == "READY":
+        return ReadyMessage.model_validate(body)
     return SendMessage.model_validate(body)

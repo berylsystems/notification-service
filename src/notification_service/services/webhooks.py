@@ -8,8 +8,14 @@
   webhooks). A STOP-type reply (``STOP``, ``STOP ALL``, ``UNSUBSCRIBE``, ``stop promotions``,
   case-insensitive) appends an OPTED_OUT consent (source STOP_REPLY) in **every** tenant where the
   phone is a customer -- the number is shared, so the guest can't tell restaurants apart -- and
-  sends one confirmation text (free inside the 24-hour window). START and anything else are
-  ignored: opting in happens only at the POS or by an admin.
+  sends one confirmation text (free inside the 24-hour window). START is ignored: opting in
+  happens only at the POS or by an admin.
+* **Pickup requests.** Any other text containing a takeaway order ref (``SGTVL-01-000013``, see
+  ``PICKUP_REF_RE``; the QR on a takeaway bill prefills it) upserts ``pickup_request(ref, phone)``
+  with the message time. The first request for a (ref, phone) gets one confirmation text; a repeat
+  request re-arms an already-notified row (``notified_at`` back to NULL) without a second
+  confirmation. STOP always wins over a ref. The message text is never stored. Anything with
+  neither STOP nor a ref is ignored.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from sg_commons.db import admin_session, tenant_session
 from sqlalchemy import Engine, text
 
 from ..domain.enums import (
+    PICKUP_REF_RE,
     STOP_WORDS,
     ConsentSource,
     ConsentStatus,
@@ -37,6 +44,7 @@ STOP_CONFIRMATION = (
     "You have been unsubscribed from promotional WhatsApp messages from restaurants using this "
     "number. You will still receive bills and sign-in codes you ask for."
 )
+PICKUP_CONFIRMATION = "Thanks! We'll message you here when order {ref} is ready."
 _TS_COLUMN = {
     MessageStatus.SENT: "sent_at",
     MessageStatus.DELIVERED: "delivered_at",
@@ -94,9 +102,73 @@ def _first_time(engine: Engine, provider_name: str, provider_msg_id: str) -> boo
     return row is not None
 
 
+def pickup_ref(text_body: str) -> str | None:
+    """The first takeaway order ref in a guest's message, upper-cased."""
+    match = PICKUP_REF_RE.search(text_body)
+    return match.group(1).upper() if match else None
+
+
+def split_ref(ref: str) -> tuple[str, str]:
+    """``SGTVL-01-000013`` -> (store code ``SGTVL``, order ref ``01-000013``)."""
+    store, _, order = ref.partition("-")
+    return store, order
+
+
+def apply_pickup_request(
+    engine: Engine, provider: WhatsAppProvider, msg: InboundMessage, ref: str
+) -> bool:
+    """Record the request; returns True if a confirmation was sent."""
+    store, order = split_ref(ref)
+    with admin_session(engine) as s:
+        row = s.execute(
+            text(
+                """
+                INSERT INTO pickup_request (ref, store_code, order_ref, phone_e164, received_at)
+                VALUES (:ref, :store, :order, :phone, :at)
+                ON CONFLICT (ref, phone_e164) DO UPDATE
+                    SET received_at = GREATEST(pickup_request.received_at, EXCLUDED.received_at),
+                        notified_at = NULL
+                RETURNING id
+                """
+            ),
+            {"ref": ref, "store": store, "order": order, "phone": msg.from_e164, "at": msg.at},
+        ).one()
+        request_id = row[0]
+    # Claim the one confirmation before sending, so two concurrent messages can't both send it.
+    with admin_session(engine) as s:
+        claimed = s.execute(
+            text(
+                "UPDATE pickup_request SET confirmed_at = now() "
+                "WHERE id = :id AND confirmed_at IS NULL RETURNING id"
+            ),
+            {"id": request_id},
+        ).first()
+    log = {"phone": mask_phone(msg.from_e164), "ref": ref}
+    if claimed is None:
+        logger.info("pickup request re-armed", extra=log)
+        return False
+    try:
+        provider.send_text(msg.from_e164, PICKUP_CONFIRMATION.format(ref=ref))
+    except ProviderError as exc:  # best effort; the request itself is recorded
+        with admin_session(engine) as s:  # un-claim so a repeat message can confirm
+            s.execute(
+                text("UPDATE pickup_request SET confirmed_at = NULL WHERE id = :id"),
+                {"id": request_id},
+            )
+        logger.warning("pickup confirmation failed", extra={**log, "error": str(exc)[:200]})
+        return False
+    logger.info("pickup request", extra=log)
+    return True
+
+
 def apply_inbound(engine: Engine, provider: WhatsAppProvider, msg: InboundMessage) -> int:
     """Returns the number of tenants opted out by this message."""
-    if not is_stop(msg.text) or not _first_time(engine, provider.name, msg.provider_msg_id):
+    if not is_stop(msg.text):
+        ref = pickup_ref(msg.text)
+        if ref is not None and _first_time(engine, provider.name, msg.provider_msg_id):
+            apply_pickup_request(engine, provider, msg, ref)
+        return 0
+    if not _first_time(engine, provider.name, msg.provider_msg_id):
         return 0
     with admin_session(engine) as s:
         targets = customers.tenants_for_phone(s, msg.from_e164)

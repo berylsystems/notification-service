@@ -14,8 +14,8 @@ message must be safe to receive twice. The sender guarantees that, as described 
 - **Body:** one JSON object per message (`SendMessage` or `SendMessageBatch`). Unknown fields are
   ignored. Only `"v": 1` is accepted.
 
-The `type` field picks one of two message types. If `type` is missing, the message is treated as
-`SEND`.
+The `type` field picks one of three message types (`SEND`, `CONSENT`, `READY`). If `type` is
+missing, the message is treated as `SEND`.
 
 ## `SEND`: send one WhatsApp template message
 
@@ -127,6 +127,42 @@ lands in the DLQ, where you can inspect it.
   current state, so redeliveries are no-ops.
 - Opt-in happens only through POS, ADMIN or IMPORT. An inbound `START` reply never opts anyone in.
 
+## `READY`: a takeaway order is ready for pickup
+
+Sent by order-service when every dish of a takeaway ticket is READY on the kitchen display.
+
+```json
+{
+  "v": 1,
+  "type": "READY",
+  "tenant_id": "6f1c…",
+  "outlet_id": "a1b2…",
+  "ticket_id": "0b9e…",
+  "ref": "SGTVL-01-000013",
+  "store_name": "Shanmuga Gounder"
+}
+```
+
+| field | required | notes |
+|---|---|---|
+| `tenant_id` | yes | UUID; recorded on the pickup request when the text is delivered |
+| `ticket_id` | yes | UUID of the POS ticket (for logs) |
+| `ref` | yes | `<store code>-<device bill no>`, the same string printed in the bill's QR. It must match `^[A-Za-z0-9][A-Za-z0-9_]{0,19}-[0-9]{2}-[0-9]{6}$` and is matched case-insensitively (stored upper-case). |
+| `store_name` | yes | 1–200 characters, used in the text |
+| `outlet_id` | no | UUID |
+
+- **24-hour rule.** A text goes only to guests who sent a WhatsApp message quoting `ref` (see
+  below) within the last 24 hours and haven't been told yet. It is a free-form service message
+  inside the guest's 24-hour window: `Your order SGTVL-01-000013 at Shanmuga Gounder is ready for
+  pickup.` If several numbers asked for the same ref, each one gets it, newest first.
+- **Nobody asked, or they asked more than 24 hours ago:** the message is logged and acked. No paid
+  template is ever sent.
+- **Idempotent.** Each request row is locked and marked `notified_at` in the same transaction as
+  the send, so a redelivered READY sends nothing new.
+- **Errors.** A transient provider error leaves that guest un-notified and fails the record, so SQS
+  redelivers it (DLQ after 5 receives). Guests already texted are not texted again. A permanent
+  error (for example, the number is not on WhatsApp) marks the request handled and is not retried.
+
 ## Inbound replies (webhook, for reference)
 
 A reply of `STOP`, `STOP ALL`, `UNSUBSCRIBE` or `stop promotions` (case-insensitive, including
@@ -136,3 +172,17 @@ the template's quick-reply button) does the following:
   The sending number is shared, so the guest can't tell restaurants apart.
 - It sends one confirmation text. This is free inside the 24-hour window.
 - Provider retries of the same inbound message are de-duplicated.
+
+A message containing a **takeaway order ref** (`SGTVL-01-000013`; the QR on a takeaway bill
+prefills `Hi! Please message me when my order SGTVL-01-000013 at Shanmuga Gounder is ready for
+pickup.`) does the following:
+
+- It records a pickup request for (ref, phone) with the message time, in the platform-level
+  `pickup_request` table, split into `store_code` (e.g. `SGTVL`) and `order_ref` (the device bill
+  number, e.g. `01-000013`) against the guest's phone. The message text is not stored.
+- The first request for a (ref, phone) gets one confirmation text: `Thanks! We'll message you here
+  when order SGTVL-01-000013 is ready.`
+- Asking again later re-arms a request that was already notified, so the next `READY` for that
+  ref texts the guest again. It doesn't send a second confirmation.
+- STOP wins: a STOP reply is never treated as a pickup request. Provider retries are
+  de-duplicated. Any other text (no STOP, no ref) is ignored.
