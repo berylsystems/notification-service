@@ -1,0 +1,193 @@
+{
+  "version": "7.0",
+  "data_api_version": "3.0",
+  "routing_model": {
+    "MENU": ["REVIEW"],
+    "REVIEW": ["SUCCESS"]
+  },
+  "screens": [
+    {
+      "id": "MENU",
+      "title": "Order takeaway",
+      "data": {
+        "store_name": {
+          "type": "string",
+          "__example__": "Spice Garden"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "description": { "type": "string" },
+              "price_label": { "type": "string" }
+            }
+          },
+          "__example__": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "title": "Masala Dosa",
+              "description": "Crisp dosa, potato masala",
+              "price_label": "₹80.00"
+            }
+          ]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "${data.store_name}"
+          },
+          {
+            "type": "TextSubheading",
+            "text": "Choose your items"
+          },
+          {
+            "type": "Form",
+            "name": "menu_form",
+            "children": [
+              {
+                "type": "TextBody",
+                "text": "Tap Review to see your total. Items and prices are loaded live for this store.",
+                "markdown": false
+              },
+              {
+                "type": "Dropdown",
+                "name": "qty_1",
+                "label": "Quantity (item 1)",
+                "data-source": [
+                  { "id": "0", "title": "0" },
+                  { "id": "1", "title": "1" },
+                  { "id": "2", "title": "2" },
+                  { "id": "3", "title": "3" },
+                  { "id": "4", "title": "4" },
+                  { "id": "5", "title": "5" }
+                ]
+              },
+              {
+                "type": "Footer",
+                "label": "Review",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "screen": "MENU",
+                    "qty_1": "${form.qty_1}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "REVIEW",
+      "title": "Review order",
+      "data": {
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "item_id": { "type": "string" },
+              "name": { "type": "string" },
+              "qty": { "type": "number" },
+              "line_label": { "type": "string" },
+              "line_total_label": { "type": "string" }
+            }
+          },
+          "__example__": [
+            {
+              "item_id": "11111111-1111-1111-1111-111111111111",
+              "name": "Masala Dosa",
+              "qty": 2,
+              "line_label": "2 × Masala Dosa",
+              "line_total_label": "₹160.00"
+            }
+          ]
+        },
+        "subtotal_label": { "type": "string", "__example__": "₹160.00" },
+        "promo_discount_label": { "type": "string", "__example__": "₹0.00" },
+        "total_label": { "type": "string", "__example__": "₹160.00" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Your order"
+          },
+          {
+            "type": "TextSubheading",
+            "text": "Total: ${data.total_label}"
+          },
+          {
+            "type": "Form",
+            "name": "review_form",
+            "children": [
+              {
+                "type": "TextInput",
+                "name": "name",
+                "label": "Your name",
+                "input-type": "text",
+                "required": true
+              },
+              {
+                "type": "Dropdown",
+                "name": "pickup_at",
+                "label": "Pickup time",
+                "data-source": [
+                  { "id": "asap", "title": "As soon as possible" }
+                ]
+              },
+              {
+                "type": "TextInput",
+                "name": "note",
+                "label": "Note (optional)",
+                "input-type": "text",
+                "required": false
+              },
+              {
+                "type": "Footer",
+                "label": "Place order",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "screen": "REVIEW",
+                    "name": "${form.name}",
+                    "pickup_at": "${form.pickup_at}",
+                    "note": "${form.note}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SUCCESS",
+      "title": "Order sent",
+      "terminal": true,
+      "success": true,
+      "data": {},
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Order sent to the restaurant"
+          },
+          {
+            "type": "TextBody",
+            "text": "We'll confirm here shortly."
+          }
+        ]
+      }
+    }
+  ]
+}

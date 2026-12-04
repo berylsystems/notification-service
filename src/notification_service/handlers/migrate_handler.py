@@ -33,7 +33,10 @@ _ROOT = Path(__file__).resolve().parents[3]
 
 _OWN_TABLES = "customer, wa_template, message, campaign, tenant_notify_settings"
 _APPEND_ONLY_TABLES = "customer_consent"
-_INDEX_TABLES = "message_ref, customer_phone_ref, inbound_event, campaign_due, pickup_request"
+_INDEX_TABLES = (
+    "message_ref, customer_phone_ref, inbound_event, campaign_due, pickup_request, "
+    "order_status_notice"
+)
 
 
 def grant_statements(app_user: str) -> list[str]:

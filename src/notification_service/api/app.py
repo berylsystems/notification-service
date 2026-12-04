@@ -26,10 +26,11 @@ from sg_commons.config import get_settings
 from sg_commons.errors import AppError, NotFoundError, UnauthorizedError, ValidationError
 from sg_commons.security import AuthContext, authenticate, require_permission
 
-from ..config import get_notify_settings
+from ..config import app_secret_bytes, get_notify_settings
 from ..domain import enums as e
 from ..providers.base import WebhookVerificationError
-from ..services import admin, campaigns, webhooks
+from ..services import admin, campaigns, flows, webhooks
+from ..services.flow_crypto import FlowCryptoError
 from . import deps
 from .schemas import (
     CampaignCreateRequest,
@@ -161,8 +162,62 @@ def webhook_receive(provider: str) -> dict[str, object]:
         body = json.loads(raw or b"{}")
     except ValueError as exc:
         raise ValidationError("body is not JSON") from exc
-    counts = webhooks.process(deps.get_engine(), adapter, body)
+    nset = get_notify_settings()
+    flow_id = nset.order_flow_id
+    order_mode = nset.order_mode
+    online_client = None
+    flow_secret = None
+    # Ordering needs the order-service client in both modes; the flow_token key only for "flow".
+    try:
+        online_client = deps.get_online_client()
+        if order_mode == "flow":
+            flow_secret = app_secret_bytes(get_settings())
+    except RuntimeError:
+        logger.warning("ordering configured but online client unavailable")
+    counts = webhooks.process(
+        deps.get_engine(),
+        adapter,
+        body,
+        online_client=online_client,
+        flow_id=flow_id,
+        flow_app_secret=flow_secret,
+        order_mode=order_mode,
+    )
     return WebhookAck(counts=counts).model_dump(mode="json")
+
+
+# =============================================================================================
+# WhatsApp Flow data endpoint (Meta encrypted exchange; signature-authenticated like webhooks)
+# =============================================================================================
+
+
+@app.post("/flows/order")
+def flow_order() -> Response[str]:
+    adapter = deps.get_provider()
+    event = app.current_event
+    raw_text = event.get("body") or ""
+    raw = base64.b64decode(raw_text) if event.get("isBase64Encoded") else raw_text.encode()
+    try:
+        adapter.verify_webhook(dict(event.headers), raw, {})
+    except WebhookVerificationError as exc:
+        logger.warning("flow signature rejected")
+        raise UnauthorizedError("flow verification failed") from exc
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError as exc:
+        raise ValidationError("body is not JSON") from exc
+    try:
+        reply = flows.handle(
+            body,
+            private_key_pem=deps.get_flow_private_key(),
+            online_client=deps.get_online_client(),
+            app_secret=app_secret_bytes(get_settings()),
+        )
+    except FlowCryptoError:
+        # Meta's signal to drop its cached public key and re-fetch ours.
+        logger.warning("flow request decryption failed")
+        return Response(status_code=421, content_type="text/plain", body="")
+    return Response(status_code=200, content_type="text/plain", body=reply)
 
 
 # =============================================================================================

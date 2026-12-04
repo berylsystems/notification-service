@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import CfnOutput, CfnParameter, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_apigatewayv2_integrations as integrations
 from aws_cdk import aws_certificatemanager as acm
@@ -52,6 +52,8 @@ HOSTED_ZONE_NAME = "sgtvl.rest"
 QUEUE_NAME = "sg-notify-send"
 DLQ_NAME = "sg-notify-send-dlq"
 WHATSAPP_SECRET_NAME = "sg/notification-service/whatsapp"
+FLOW_KEYS_SECRET_NAME = "sg/notification-service/flow-keys"
+ORDER_ONLINE_URL = "https://orders.sgtvl.rest"  # order-service HTTPS origin for /online/*
 SENDER_TIMEOUT = Duration.seconds(30)
 SENDER_CONCURRENCY = 5
 
@@ -124,6 +126,33 @@ class NotificationServiceStack(Stack):
             removal_policy=RemovalPolicy.RETAIN,
         )
 
+        # ---- Flow endpoint RSA private key (Phase 2; owned, RETAIN) ----
+        # Placeholder only -- fill via scripts/flow_setup.py (generates the keypair; the public key
+        # goes to Meta, the private key here as {"private_key_pem": "..."}). Never real keys here.
+        flow_keys_secret = secretsmanager.Secret(
+            self,
+            "FlowKeysSecret",
+            secret_name=FLOW_KEYS_SECRET_NAME,
+            description="RSA private key (PEM) for the WhatsApp ordering Flow endpoint (JSON)",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                secret_string_template=json.dumps({"private_key_pem": "REPLACE_ME"}),
+                generate_string_key="unused",
+                password_length=8,
+            ),
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+
+        # ---- order-service wiring (Phase 2: IAM-authorised /online/* storefront routes) ----
+        order_online_api_arn = CfnParameter(
+            self,
+            "orderOnlineExecuteApiArn",
+            type="String",
+            default="",
+            description="order-service OnlineExecuteApiArn (execute-api ARN of /online/*); "
+            "required for in-WhatsApp ordering",
+        ).value_as_string
+        order_flow_id = str(self.node.try_get_context("orderFlowId") or "")
+
         # ---- Queue + DLQ (fixed names; producers build the ARN deterministically) ----
         dlq = sqs.Queue(
             self,
@@ -163,8 +192,16 @@ class NotificationServiceStack(Stack):
         # Pass the secret NAME (not a partial ARN): Secrets Manager resolves it to the full ARN,
         # which grant_read's policy matches.
         provider_env = {"SG_NOTIFY_WHATSAPP_SECRET_NAME": WHATSAPP_SECRET_NAME}
+        # WhatsApp storefront (Phase 2) wiring for the API Lambda (webhook order-intent + the Flow
+        # endpoint). SG_ORDER_FLOW_ID is only set once the Flow is published on Meta.
+        flow_env = {
+            "SG_NOTIFY_FLOW_KEYS_SECRET_NAME": FLOW_KEYS_SECRET_NAME,
+            "SG_ORDER_ONLINE_URL": ORDER_ONLINE_URL,
+        }
+        if order_flow_id:
+            flow_env["SG_ORDER_FLOW_ID"] = order_flow_id
 
-        # ---- API Lambda (admin routes + provider webhooks) ----
+        # ---- API Lambda (admin routes + provider webhooks + Flow endpoint) ----
         fn = PythonFunction(
             self,
             "NotifyFn",
@@ -172,7 +209,7 @@ class NotificationServiceStack(Stack):
             handler="handler",
             memory_size=512,
             timeout=Duration.seconds(30),
-            environment={**common_env, **provider_env},
+            environment={**common_env, **provider_env, **flow_env},
             **common_lambda,  # type: ignore[arg-type]
         )
         # verify-only (never signs) -- grant on the imported key ARN via an inline policy
@@ -181,6 +218,13 @@ class NotificationServiceStack(Stack):
         )
         app_secret.grant_read(fn)
         whatsapp_secret.grant_read(fn)  # webhook verification + STOP confirmation text
+        flow_keys_secret.grant_read(fn)  # Flow endpoint RSA private key
+        # Call order-service's IAM-authorised /online/* storefront routes (SigV4 as this role).
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["execute-api:Invoke"], resources=[order_online_api_arn]
+            )
+        )
 
         # ---- Sender (SQS -> provider) ----
         sender_fn = PythonFunction(
@@ -316,6 +360,8 @@ class NotificationServiceStack(Stack):
         CfnOutput(self, "CustomUrl", value=f"https://{DOMAIN_NAME}/")
         CfnOutput(self, "ApiUrl", value=http_api.url or "")
         CfnOutput(self, "WebhookUrl", value=f"https://{DOMAIN_NAME}/webhooks/whatsapp/meta")
+        CfnOutput(self, "FlowEndpointUrl", value=f"https://{DOMAIN_NAME}/flows/order")
+        CfnOutput(self, "FlowKeysSecretName", value=FLOW_KEYS_SECRET_NAME)
         CfnOutput(self, "MigrateFunctionName", value=migrate_fn.function_name)
         CfnOutput(self, "NotifyAppSecretArn", value=app_secret.secret_arn)
         CfnOutput(self, "WhatsAppSecretName", value=WHATSAPP_SECRET_NAME)

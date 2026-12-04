@@ -42,7 +42,13 @@ from sg_commons.db import admin_session, tenant_session
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
-from ..domain.contract import ConsentMessage, ReadyMessage, SendMessage, parse_message
+from ..domain.contract import (
+    ConsentMessage,
+    OrderStatusMessage,
+    ReadyMessage,
+    SendMessage,
+    parse_message,
+)
 from ..domain.enums import (
     ConsentStatus,
     MessageStatus,
@@ -79,7 +85,78 @@ def handle(engine: Engine, provider: WhatsAppProvider, body: dict[str, Any]) -> 
         return "CONSENT"
     if isinstance(msg, ReadyMessage):
         return notify_ready(engine, provider, msg).value
+    if isinstance(msg, OrderStatusMessage):
+        return notify_order_status(engine, provider, msg).value
     return send(engine, provider, msg).value
+
+
+# =============================================================================================
+# ORDER_STATUS (WhatsApp order accepted / rejected)
+# =============================================================================================
+
+ACCEPTED_TEXT = "Your order {ref} at {store} is confirmed.{when} We'll message you when it's ready."
+REJECTED_TEXT = "Sorry, we can't take your order {ref} at {store} right now.{reason}"
+
+
+def notify_order_status(
+    engine: Engine, provider: WhatsAppProvider, msg: OrderStatusMessage
+) -> MessageStatus:
+    """Text the customer their WhatsApp order was accepted/rejected. Once per ticket+state."""
+    log = {"ref": msg.ref.upper(), "ticket_id": str(msg.ticket_id), "state": msg.state}
+    # Dedupe at-least-once SQS delivery: claim (ticket_id, state) first.
+    with admin_session(engine) as s:
+        claimed = s.execute(
+            text(
+                "INSERT INTO order_status_notice (ticket_id, state) VALUES (:t, :st) "
+                "ON CONFLICT (ticket_id, state) DO NOTHING RETURNING ticket_id"
+            ),
+            {"t": msg.ticket_id, "st": msg.state},
+        ).first()
+    if claimed is None:
+        logger.info("order status: already sent; skipped", extra=log)
+        return MessageStatus.SKIPPED
+
+    store = msg.store_name.strip()
+    if msg.state == "ACCEPTED":
+        when = f" Ready around {_hhmm(msg.ready_at)}." if _hhmm(msg.ready_at) else ""
+        body = ACCEPTED_TEXT.format(ref=msg.ref.upper(), store=store, when=when)
+    else:
+        reason = f" {msg.reason.strip()}" if msg.reason and msg.reason.strip() else ""
+        body = REJECTED_TEXT.format(ref=msg.ref.upper(), store=store, reason=reason)
+    try:
+        provider.send_text(msg.phone, body)
+    except TransientProviderError:
+        # undo the claim so the SQS retry can try again
+        with admin_session(engine) as s:
+            s.execute(
+                text("DELETE FROM order_status_notice WHERE ticket_id = :t AND state = :st"),
+                {"t": msg.ticket_id, "st": msg.state},
+            )
+        raise
+    except PermanentProviderError as exc:
+        logger.warning(
+            "order status: permanent provider error", extra={**log, "error": str(exc)[:200]}
+        )
+        return MessageStatus.FAILED
+    logger.info("order status: sent", extra={**log, "phone": mask_phone(msg.phone)})
+    return MessageStatus.SENT
+
+
+def _hhmm(iso: str | None) -> str:
+    """ "HH:MM" in IST for an ISO instant, or "" if absent/unparseable."""
+    if not iso:
+        return ""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        return (
+            datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            .astimezone(ZoneInfo("Asia/Kolkata"))
+            .strftime("%H:%M")
+        )
+    except Exception:
+        return ""
 
 
 # =============================================================================================

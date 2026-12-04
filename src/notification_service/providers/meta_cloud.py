@@ -138,6 +138,48 @@ class MetaCloudProvider(WhatsAppProvider):
         }
 
     @staticmethod
+    def flow_payload(
+        to_e164: str,
+        flow_id: str,
+        flow_token: str,
+        *,
+        cta: str,
+        screen: str,
+        header: str | None = None,
+        body: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        action_payload: dict[str, Any] = {"screen": screen}
+        if data:
+            action_payload["data"] = data
+        interactive: dict[str, Any] = {
+            "type": "flow",
+            "action": {
+                "name": "flow",
+                "parameters": {
+                    "flow_message_version": "3",
+                    "flow_token": flow_token,
+                    "flow_id": flow_id,
+                    "flow_cta": cta,
+                    "flow_action": "navigate",
+                    "flow_action_payload": action_payload,
+                    "mode": "published",
+                },
+            },
+        }
+        if header:
+            interactive["header"] = {"type": "text", "text": header}
+        if body:
+            interactive["body"] = {"text": body}
+        return {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to_e164.lstrip("+"),
+            "type": "interactive",
+            "interactive": interactive,
+        }
+
+    @staticmethod
     def text_payload(to_e164: str, text: str) -> dict[str, Any]:
         return {
             "messaging_product": "whatsapp",
@@ -183,6 +225,23 @@ class MetaCloudProvider(WhatsAppProvider):
 
     def send_text(self, to_e164: str, text: str) -> str:
         return self._post(self.text_payload(to_e164, text))
+
+    def send_flow(
+        self,
+        to_e164: str,
+        flow_id: str,
+        flow_token: str,
+        *,
+        cta: str,
+        screen: str,
+        header: str | None = None,
+        body: str | None = None,
+    ) -> str:
+        return self._post(
+            self.flow_payload(
+                to_e164, flow_id, flow_token, cta=cta, screen=screen, header=header, body=body
+            )
+        )
 
     # ---- webhooks ----
 

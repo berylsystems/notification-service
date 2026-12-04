@@ -119,6 +119,12 @@ def _build_paths() -> dict[str, Any]:
                         security=_PROVIDER, params=["provider"],
                         headers=["X-Hub-Signature-256"], response="WebhookAck"),
         },
+        "/flows/order": {
+            "post": _op("flowOrderEndpoint", "WhatsApp Flow data endpoint (Meta encrypted "
+                        "exchange). X-Hub-Signature-256 over the raw body; request and response "
+                        "are base64 ciphertext (text/plain, not JSON)", tag=W,
+                        security=_PROVIDER, headers=["X-Hub-Signature-256"]),
+        },
         "/notify/messages": {
             "get": _op("listMessages", "Message log, newest first, phones masked (notify:read)",
                        tag=M, security=_ADMIN,

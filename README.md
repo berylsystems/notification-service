@@ -34,7 +34,8 @@ Errors are RFC 7807. Lists use cursors: `?cursor=&limit=` returns `{items, next_
 | Route | Auth | Notes |
 |---|---|---|
 | `GET /webhooks/whatsapp/{provider}` | verify token | Meta handshake: echoes `hub.challenge` (text/plain) |
-| `POST /webhooks/whatsapp/{provider}` | `X-Hub-Signature-256` | HMAC-SHA256 of the raw body with `app_secret`, compared in constant time. Handles statuses, inbound STOP and inbound takeaway order refs (pickup requests). |
+| `POST /webhooks/whatsapp/{provider}` | `X-Hub-Signature-256` | HMAC-SHA256 of the raw body with `app_secret`, compared in constant time. Handles statuses, inbound STOP, inbound takeaway order refs (pickup requests) and **order intent** (`Order <code>` / `menu`) → Flow message. |
+| `POST /flows/order` | `X-Hub-Signature-256` | **WhatsApp Flow data endpoint (Phase 2).** Meta's encrypted exchange (RSA-OAEP + AES-GCM). `text/plain` base64 request/response. Loads menu / quotes / places orders via order-service. See `docs/NOTIFY_CONTRACT.md` "Flow ordering (Phase 2)". |
 | `GET /notify/messages?purpose=&status=&outlet_id=&campaign_id=&from=&to=` | `notify:read` | message log. OTP params appear as `******`. |
 | `GET /notify/customers?consent=OPTED_IN\|OPTED_OUT\|NONE&phone=` | `notify:read` | customers with their latest consent |
 | `GET /notify/customers/{id}` | `notify:read` | consent history, newest first |

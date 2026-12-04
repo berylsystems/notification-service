@@ -19,7 +19,7 @@ from notification_service.services import customers
 
 def test_migrations_applied(admin_url: str, app_url: str) -> None:
     rows = admin_fetch(admin_url, "SELECT version_num FROM alembic_version_notify")
-    assert [r[0] for r in rows] == ["0003"]
+    assert [r[0] for r in rows] == ["0004"]
     tables = {
         r[0]
         for r in admin_fetch(
@@ -38,6 +38,7 @@ def test_migrations_applied(admin_url: str, app_url: str) -> None:
         "inbound_event",
         "campaign_due",
         "pickup_request",
+        "order_status_notice",
     } <= tables
     rls = {
         r[0]

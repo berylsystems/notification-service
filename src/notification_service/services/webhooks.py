@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from aws_lambda_powertools import Logger
@@ -36,7 +37,8 @@ from ..domain.enums import (
     status_advances,
 )
 from ..providers.base import InboundMessage, ProviderError, StatusUpdate, WhatsAppProvider
-from . import customers
+from . import customers, flow_token
+from .online_client import OnlineClient, OnlineClientError
 
 logger = Logger(service="notification-service", child=True)
 
@@ -45,6 +47,16 @@ STOP_CONFIRMATION = (
     "number. You will still receive bills and sign-in codes you ask for."
 )
 PICKUP_CONFIRMATION = "Thanks! We'll message you here when order {ref} is ready."
+ORDER_NOT_READY = (
+    "Online ordering isn't switched on yet. Please order at the counter — we'll be ready for you."
+)
+ORDER_NO_STORE = "Send *Order <your store code>* or scan the QR at the store to order."
+ORDER_CLOSED = "Online ordering is closed right now. Please try again during opening hours."
+
+# "order", "order sgtvl", "menu" — the whole message, so ordinary chatter never matches.
+ORDER_INTENT_RE = re.compile(
+    r"^\s*(?:order|menu)\b\s*([A-Za-z0-9][A-Za-z0-9_]{0,19})?\s*$", re.IGNORECASE
+)
 _TS_COLUMN = {
     MessageStatus.SENT: "sent_at",
     MessageStatus.DELIVERED: "delivered_at",
@@ -114,6 +126,109 @@ def split_ref(ref: str) -> tuple[str, str]:
     return store, order
 
 
+def order_intent(text_body: str) -> tuple[bool, str | None]:
+    """``(is_order_intent, code_or_None)`` for ``Order <code>`` / bare ``order`` / ``menu``."""
+    match = ORDER_INTENT_RE.match(text_body)
+    if match is None:
+        return False, None
+    code = match.group(1)
+    return True, code.upper() if code else None
+
+
+def _recent_store_code(engine: Engine, phone_e164: str) -> str | None:
+    """The store code this phone most recently asked about (a prior pickup request), for a bare
+    ``order``/``menu`` with no code."""
+    with admin_session(engine) as s:
+        row = s.execute(
+            text(
+                "SELECT store_code FROM pickup_request WHERE phone_e164 = :p "
+                "ORDER BY received_at DESC LIMIT 1"
+            ),
+            {"p": phone_e164},
+        ).first()
+    return str(row[0]) if row else None
+
+
+def apply_order_intent(
+    engine: Engine,
+    provider: WhatsAppProvider,
+    msg: InboundMessage,
+    code: str | None,
+    *,
+    online_client: OnlineClient | None,
+    flow_id: str | None,
+    app_secret: bytes | None,
+    order_mode: str = "link",
+) -> None:
+    """Resolve the store and start ordering: send a web order link (``order_mode="link"``) or the
+    in-chat Flow (``order_mode="flow"``), or a helpful text when something isn't ready."""
+    log = {"phone": mask_phone(msg.from_e164), "code": code, "mode": order_mode}
+    flow_mode = order_mode == "flow"
+    if online_client is None or (flow_mode and (not flow_id or not app_secret)):
+        _best_effort_text(provider, msg.from_e164, ORDER_NOT_READY)
+        logger.info("order intent, not configured", extra=log)
+        return
+    resolved = code or _recent_store_code(engine, msg.from_e164)
+    stores: list[dict[str, Any]] = []
+    if resolved:
+        try:
+            stores = online_client.find_stores(resolved)
+        except OnlineClientError as exc:
+            logger.warning("store lookup failed", extra={**log, "error": str(exc)[:200]})
+    if len(stores) != 1:
+        _best_effort_text(provider, msg.from_e164, ORDER_NO_STORE)
+        logger.info("order intent unresolved", extra={**log, "matches": len(stores)})
+        return
+    store = stores[0]
+    if not store.get("enabled", False):
+        _best_effort_text(provider, msg.from_e164, ORDER_CLOSED)
+        logger.info("order intent, store closed", extra=log)
+        return
+    tenant_id, outlet_id = str(store["tenant_id"]), str(store["outlet_id"])
+    store_name = str(store.get("store_name") or "")
+    if flow_mode:
+        assert flow_id is not None and app_secret is not None  # guaranteed by the gate above
+        token = flow_token.make(app_secret, tenant_id, outlet_id, msg.from_e164)
+        try:
+            provider.send_flow(
+                msg.from_e164,
+                flow_id,
+                token,
+                cta="Order now",
+                screen="MENU",
+                header=store_name or None,
+                body=f"Order from {store_name}" if store_name else "Order takeaway",
+            )
+        except ProviderError as exc:
+            logger.warning("flow message failed", extra={**log, "error": str(exc)[:200]})
+            return
+        logger.info("order flow sent", extra=log)
+        return
+    # link mode: mint a signed order link (carries the store + this phone) and send it.
+    try:
+        link = online_client.order_link(tenant_id, outlet_id, msg.from_e164)
+    except OnlineClientError as exc:
+        logger.warning("order-link failed", extra={**log, "error": str(exc)[:200]})
+        _best_effort_text(provider, msg.from_e164, ORDER_NOT_READY)
+        return
+    url = str(link.get("url") or "")
+    intro = f"Order from {store_name}" if store_name else "Order takeaway"
+    _best_effort_text(
+        provider,
+        msg.from_e164,
+        f"{intro} 👇\n{url}\n\nTap to choose items and place your order. Pay at pickup. "
+        "This link works for about 24 hours.",
+    )
+    logger.info("order link sent", extra=log)
+
+
+def _best_effort_text(provider: WhatsAppProvider, to: str, body: str) -> None:
+    try:
+        provider.send_text(to, body)
+    except ProviderError as exc:
+        logger.warning("text send failed", extra={"error": str(exc)[:200]})
+
+
 def apply_pickup_request(
     engine: Engine, provider: WhatsAppProvider, msg: InboundMessage, ref: str
 ) -> bool:
@@ -161,12 +276,37 @@ def apply_pickup_request(
     return True
 
 
-def apply_inbound(engine: Engine, provider: WhatsAppProvider, msg: InboundMessage) -> int:
-    """Returns the number of tenants opted out by this message."""
+def apply_inbound(
+    engine: Engine,
+    provider: WhatsAppProvider,
+    msg: InboundMessage,
+    *,
+    online_client: OnlineClient | None = None,
+    flow_id: str | None = None,
+    flow_app_secret: bytes | None = None,
+    order_mode: str = "link",
+) -> int:
+    """Returns the number of tenants opted out by this message.
+
+    Order of checks: STOP -> pickup ref -> order intent -> ignore."""
     if not is_stop(msg.text):
         ref = pickup_ref(msg.text)
-        if ref is not None and _first_time(engine, provider.name, msg.provider_msg_id):
-            apply_pickup_request(engine, provider, msg, ref)
+        if ref is not None:
+            if _first_time(engine, provider.name, msg.provider_msg_id):
+                apply_pickup_request(engine, provider, msg, ref)
+            return 0
+        intent, code = order_intent(msg.text)
+        if intent and _first_time(engine, provider.name, msg.provider_msg_id):
+            apply_order_intent(
+                engine,
+                provider,
+                msg,
+                code,
+                online_client=online_client,
+                flow_id=flow_id,
+                app_secret=flow_app_secret,
+                order_mode=order_mode,
+            )
         return 0
     if not _first_time(engine, provider.name, msg.provider_msg_id):
         return 0
@@ -190,7 +330,16 @@ def apply_inbound(engine: Engine, provider: WhatsAppProvider, msg: InboundMessag
     return opted_out
 
 
-def process(engine: Engine, provider: WhatsAppProvider, body: Any) -> dict[str, int]:
+def process(
+    engine: Engine,
+    provider: WhatsAppProvider,
+    body: Any,
+    *,
+    online_client: OnlineClient | None = None,
+    flow_id: str | None = None,
+    flow_app_secret: bytes | None = None,
+    order_mode: str = "link",
+) -> dict[str, int]:
     counts = {"statuses": 0, "updated": 0, "inbound": 0, "opted_out": 0}
     for event in provider.parse_webhook(body):
         if isinstance(event, StatusUpdate):
@@ -198,5 +347,13 @@ def process(engine: Engine, provider: WhatsAppProvider, body: Any) -> dict[str, 
             counts["updated"] += int(apply_status(engine, provider.name, event))
         else:
             counts["inbound"] += 1
-            counts["opted_out"] += apply_inbound(engine, provider, event)
+            counts["opted_out"] += apply_inbound(
+                engine,
+                provider,
+                event,
+                online_client=online_client,
+                flow_id=flow_id,
+                flow_app_secret=flow_app_secret,
+                order_mode=order_mode,
+            )
     return counts

@@ -88,6 +88,21 @@ class WhatsAppProvider(ABC):
         """Free-form text (only valid inside the 24-hour customer-service window)."""
 
     @abstractmethod
+    def send_flow(
+        self,
+        to_e164: str,
+        flow_id: str,
+        flow_token: str,
+        *,
+        cta: str,
+        screen: str,
+        header: str | None = None,
+        body: str | None = None,
+    ) -> str:
+        """Send an interactive **Flow** message (navigate to ``screen`` with the signed
+        ``flow_token``). An interactive service message, valid inside the 24-hour window."""
+
+    @abstractmethod
     def verify_challenge(self, query: Mapping[str, str]) -> str:
         """Subscription handshake (GET); returns the body to echo or raises
         :class:`WebhookVerificationError`."""

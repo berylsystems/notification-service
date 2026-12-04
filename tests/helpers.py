@@ -1,14 +1,20 @@
-"""Test helpers: seeding, minting admin tokens, calling the HTTP router, signed webhooks."""
+"""Test helpers: seeding, minting admin tokens, calling the HTTP router, signed webhooks,
+plus Flow (Phase 2) crypto emulation and a fake order-service client."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import os
 import time
 from typing import Any
 from uuid import UUID, uuid4
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sg_commons.config import get_settings
 from sg_commons.crypto import tokens
 from sg_commons.crypto.signer import LocalRsaSigner
@@ -16,6 +22,7 @@ from sg_commons.db import make_engine
 from sqlalchemy import text
 
 from notification_service.api import app as api
+from notification_service.services.online_client import OnlineClient
 
 APP_SECRET = "test-app-secret"
 VERIFY_TOKEN = "test-verify-token"
@@ -117,6 +124,31 @@ def ready_msg(tenant_id: UUID, ref: str, store_name: str = "Shanmuga Gounder") -
         "ref": ref,
         "store_name": store_name,
     }
+
+
+def order_status_msg(
+    tenant_id: UUID,
+    ref: str,
+    to: str,
+    state: str = "ACCEPTED",
+    *,
+    ticket_id: UUID | None = None,
+    store_name: str = "Shanmuga Gounder",
+    **extra: Any,
+) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        "v": 1,
+        "type": "ORDER_STATUS",
+        "tenant_id": str(tenant_id),
+        "outlet_id": str(uuid4()),
+        "ticket_id": str(ticket_id or uuid4()),
+        "ref": ref,
+        "phone": to,
+        "state": state,
+        "store_name": store_name,
+    }
+    msg.update(extra)
+    return msg
 
 
 def consent_msg(tenant_id: UUID, to: str, status: str = "OPTED_IN", **extra: Any) -> dict[str, Any]:
@@ -227,6 +259,163 @@ def signed_webhook(payload: dict[str, Any], secret: str = APP_SECRET) -> tuple[i
         "POST", "/webhooks/whatsapp/fake", headers={"x-hub-signature-256": sig}, raw_body=raw
     )
     return status, data
+
+
+# ---- Flow (Phase 2) crypto emulation + fake order-service client ----
+
+_OAEP = padding.OAEP(
+    mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None
+)
+
+
+def flow_keypair() -> tuple[bytes, bytes]:
+    """``(private_pem, public_pem)`` for a fresh RSA-2048 key (private PKCS8, public SPKI)."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    public_pem = key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return private_pem, public_pem
+
+
+def encrypt_meta_request(
+    public_pem: bytes,
+    request: dict[str, Any],
+    *,
+    aes_key: bytes | None = None,
+    iv: bytes | None = None,
+) -> tuple[dict[str, Any], bytes, bytes]:
+    """Emulate Meta: RSA-OAEP wrap a random AES key, AES-GCM encrypt the request JSON. Returns
+    ``(body, aes_key, iv)`` where ``body`` is what Meta POSTs."""
+    aes_key = aes_key or os.urandom(16)
+    iv = iv or os.urandom(12)
+    public_key = serialization.load_pem_public_key(public_pem)
+    encrypted_aes_key = public_key.encrypt(aes_key, _OAEP)  # type: ignore[union-attr]
+    ciphertext = AESGCM(aes_key).encrypt(iv, json.dumps(request).encode(), None)
+    body = {
+        "encrypted_flow_data": base64.b64encode(ciphertext).decode(),
+        "encrypted_aes_key": base64.b64encode(encrypted_aes_key).decode(),
+        "initial_vector": base64.b64encode(iv).decode(),
+    }
+    return body, aes_key, iv
+
+
+def decrypt_meta_response(b64_response: str, aes_key: bytes, iv: bytes) -> dict[str, Any]:
+    """What Meta's client does with our response: AES-GCM decrypt with the flipped IV."""
+    flipped = bytes(b ^ 0xFF for b in iv)
+    plaintext = AESGCM(aes_key).decrypt(flipped, base64.b64decode(b64_response), None)
+    return json.loads(plaintext)  # type: ignore[no-any-return]
+
+
+def signed_flow(raw_json: str, secret: str = APP_SECRET) -> tuple[int, Any, dict[str, Any]]:
+    """POST a signed Flow endpoint request; returns ``(status, body, headers)`` (body is text)."""
+    sig = "sha256=" + hmac.new(secret.encode(), raw_json.encode(), hashlib.sha256).hexdigest()
+    return call_full(
+        "POST", "/flows/order", headers={"x-hub-signature-256": sig}, raw_body=raw_json
+    )
+
+
+class FakeOnlineClient(OnlineClient):
+    """In-memory order-service double; records calls so tests can assert on them."""
+
+    def __init__(
+        self,
+        *,
+        stores: list[dict[str, Any]] | None = None,
+        menu: dict[str, Any] | None = None,
+        quote: dict[str, Any] | None = None,
+        order: dict[str, Any] | None = None,
+        place_error: Exception | None = None,
+    ) -> None:
+        self.stores = stores or []
+        self.place_error = place_error
+        self._menu = menu or {
+            "store": {"id": str(uuid4()), "name": "Spice Garden", "code": "SGTVL"},
+            "channel_id": str(uuid4()),
+            "items": [
+                {
+                    "id": str(uuid4()),
+                    "name": "Masala Dosa",
+                    "description": "Crisp",
+                    "price": "80.00",
+                }
+            ],
+        }
+        self._quote = quote or {
+            "lines": [
+                {
+                    "item_id": self._menu["items"][0]["id"],
+                    "name": "Masala Dosa",
+                    "qty": 2,
+                    "line_total": "160.00",
+                }
+            ],
+            "subtotal": "160.00",
+            "promo_discount": "0.00",
+            "total": "160.00",
+        }
+        self._order = order or {
+            "ticket_id": str(uuid4()),
+            "ref": "SGTVL-99-000012",
+            "device_bill_no": "99-000012",
+            "total": "160.00",
+        }
+        self.calls: list[tuple[str, Any]] = []
+
+    def find_stores(self, code: str) -> list[dict[str, Any]]:
+        self.calls.append(("find_stores", code))
+        return [s for s in self.stores if s.get("code") == code]
+
+    def order_link(self, tenant_id: str, outlet_id: str, phone: str) -> dict[str, Any]:
+        self.calls.append(("order_link", (tenant_id, outlet_id, phone)))
+        return {
+            "token": "tok-" + outlet_id,
+            "url": f"https://app.sgtvl.rest/order/?t=tok-{outlet_id}",
+        }
+
+    def get_menu(self, tenant_id: str, outlet_id: str) -> dict[str, Any]:
+        self.calls.append(("get_menu", (tenant_id, outlet_id)))
+        return self._menu
+
+    def quote(self, tenant_id: str, outlet_id: str, lines: list[dict[str, Any]]) -> dict[str, Any]:
+        self.calls.append(("quote", (tenant_id, outlet_id, lines)))
+        return self._quote
+
+    def place_order(
+        self,
+        tenant_id: str,
+        outlet_id: str,
+        *,
+        idempotency_key: str,
+        phone: str,
+        name: str,
+        pickup_at: str | None,
+        note: str | None,
+        lines: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.calls.append(
+            (
+                "place_order",
+                {
+                    "tenant_id": tenant_id,
+                    "outlet_id": outlet_id,
+                    "idempotency_key": idempotency_key,
+                    "phone": phone,
+                    "name": name,
+                    "pickup_at": pickup_at,
+                    "note": note,
+                    "lines": lines,
+                },
+            )
+        )
+        if self.place_error is not None:
+            raise self.place_error
+        return self._order
 
 
 def meta_status(provider_msg_id: str, status: str, ts: int = 1_763_200_000) -> dict[str, Any]:

@@ -14,7 +14,7 @@ message must be safe to receive twice. The sender guarantees that, as described 
 - **Body:** one JSON object per message (`SendMessage` or `SendMessageBatch`). Unknown fields are
   ignored. Only `"v": 1` is accepted.
 
-The `type` field picks one of three message types (`SEND`, `CONSENT`, `READY`). If `type` is
+The `type` field picks one of the message types (`SEND`, `CONSENT`, `READY`, `ORDER_STATUS`). If `type` is
 missing, the message is treated as `SEND`.
 
 ## `SEND`: send one WhatsApp template message
@@ -163,6 +163,34 @@ Sent by order-service when every dish of a takeaway ticket is READY on the kitch
   redelivers it (DLQ after 5 receives). Guests already texted are not texted again. A permanent
   error (for example, the number is not on WhatsApp) marks the request handled and is not retried.
 
+## `ORDER_STATUS`: a WhatsApp (online) order was accepted or rejected
+
+Sent by order-service when staff accept, reject or **block** an incoming WhatsApp order.
+
+```json
+{
+  "v": 1,
+  "type": "ORDER_STATUS",
+  "tenant_id": "…",
+  "outlet_id": "…",
+  "ticket_id": "…",
+  "ref": "SGTVL-99-000012",
+  "phone": "+9199…",
+  "state": "ACCEPTED",
+  "ready_at": "2026-12-03T14:00:00Z",
+  "reason": null,
+  "store_name": "Shanmuga Gounder"
+}
+```
+
+- **ACCEPTED** → "Your order {ref} at {store} is confirmed. Ready around {HH:MM IST}. …" (`ready_at` optional).
+- **REJECTED** → "Sorry, we can't take your order {ref} at {store} right now. {reason}" (`reason` appended when present).
+- **Block** arrives as `state":"REJECTED"` with `reason:null` — the customer gets the neutral rejection; the
+  block is never revealed.
+- Free-form `send_text` inside the customer's 24 h window (they just ordered), so no paid template.
+- **Idempotent** on `(ticket_id, state)` via `order_status_notice`: a redelivered message sends nothing new;
+  ACCEPTED and REJECTED for the same ticket are separate notices.
+
 ## Inbound replies (webhook, for reference)
 
 A reply of `STOP`, `STOP ALL`, `UNSUBSCRIBE` or `stop promotions` (case-insensitive, including
@@ -172,6 +200,17 @@ the template's quick-reply button) does the following:
   The sending number is shared, so the guest can't tell restaurants apart.
 - It sends one confirmation text. This is free inside the 24-hour window.
 - Provider retries of the same inbound message are de-duplicated.
+
+A message that is **order intent** — `Order <store code>` (`order sgtvl`), or a bare `order` /
+`menu` — starts ordering. `SG_ORDER_MODE` selects how: **`link`** (default) replies with a web
+order-page link, **`flow`** sends the in-WhatsApp Flow (see "Flow ordering (Phase 2)" below). Order
+of inbound checks is **STOP → pickup ref → order intent → ignore**.
+
+**Link mode (default).** Resolve the store (`GET /online/stores?code=`, exactly one and `enabled`),
+mint a signed order link (`POST /online/outlets/{outlet}/order-link {tenant_id, phone}` → `{token,
+url}`) and `send_text` the url. The link (`app.sgtvl.rest/order/?t=<token>`) carries the store + the
+sender's phone, so the page needs no login and the phone can't be spoofed. Disabled store → "Online
+ordering is closed right now."
 
 A message containing a **takeaway order ref** (`SGTVL-01-000013`; the QR on a takeaway bill
 prefills `Hi! Please message me when my order SGTVL-01-000013 at Shanmuga Gounder is ready for
@@ -186,3 +225,79 @@ pickup.`) does the following:
   ref texts the guest again. It doesn't send a second confirmation.
 - STOP wins: a STOP reply is never treated as a pickup request. Provider retries are
   de-duplicated. Any other text (no STOP, no ref) is ignored.
+
+## Flow ordering (Phase 2): in-WhatsApp takeaway orders
+
+A customer orders takeaway **inside WhatsApp** via a Meta **Flow** (an in-chat form). This service
+owns the entry message and the encrypted Flow data endpoint; order-service (Phase 1) owns the
+storefront menu/quote/order service routes and the POS accept/reject queue.
+
+### Entry (inbound `Order <code>`)
+
+- The QR / poster link opens WhatsApp prefilled with `Order SGTVL`. A bare `order` / `menu` from a
+  phone that recently asked about a store (a prior `pickup_request`) resolves to that store.
+- The store is resolved against order-service `GET /online/stores?code=<CODE>` (SigV4, IAM auth).
+  **Exactly one** active match → we send an interactive **Flow message** (`send_flow`): CTA
+  "Order now", navigate to screen `MENU`, with a signed `flow_token`. No / ambiguous match → a text
+  "Send *Order <your store code>* or scan the QR at the store to order." If `SG_ORDER_FLOW_ID` is
+  unset (Flow not yet published on Meta) the entry degrades to a friendly "ordering isn't on yet"
+  text. Inbound de-dup (`inbound_event`) applies as for STOP/pickup.
+
+### `flow_token`
+
+A self-contained, signed binding minted when we send the Flow and verified on every endpoint call;
+it is also the order's **idempotency key**.
+
+```
+base64url("v1.<tenant_id>.<outlet_id>.<phone_e164>.<exp_epoch>")
+  + "." + base64url(HMAC_SHA256(subkey(app_secret, "flow-token"), that-payload))
+```
+
+- HMAC over the raw `v1.…` payload bytes; signing key = `subkey(app_secret, "flow-token")`
+  (`HMAC_SHA256(app_secret, "flow-token")`, the same derivation device tokens use). TTL ~24 h.
+- `verify` returns `{tenant_id, outlet_id, phone}` or `None` (bad signature / expired), constant-time.
+
+### Flow data endpoint `POST /flows/order` (Meta encrypted exchange)
+
+1. **Signature** `X-Hub-Signature-256` over the raw body (same check as the webhook; bad → 401).
+2. **Decrypt** (`services/flow_crypto.py`). Request body `{encrypted_flow_data, encrypted_aes_key,
+   initial_vector}` (base64). The AES key is **RSA-OAEP (SHA-256, MGF1 SHA-256)** unwrapped with our
+   private key (`sg/notification-service/flow-keys`). `encrypted_flow_data` is **AES-GCM**
+   (`ciphertext || 16-byte tag`), nonce = `initial_vector`, no AAD. AES-128/192/256 all accepted.
+   Undecryptable → **HTTP 421** (Meta re-fetches our public key).
+3. **Respond** AES-GCM with the **same AES key** and a **flipped IV** (bitwise NOT of each request
+   IV byte); body = base64(`ciphertext || tag`) returned as **`text/plain`**, HTTP 200.
+
+Actions on the decrypted request `{version, action, screen?, data?, flow_token?}`:
+
+| action / screen | behaviour |
+|---|---|
+| `ping` | `{"data": {"status": "active"}}` (no token needed) |
+| any with `data.error_message` | `{"data": {"acknowledged": true}}` |
+| invalid / expired `flow_token` | terminal `SUCCESS` screen with a friendly message (never 500) |
+| `INIT` | `GET /online/outlets/{outlet}/menu` → `{"screen":"MENU","data":{store_name, items:[{id,title,description,price_label}]}}` |
+| `data_exchange` from `MENU` | `POST /online/outlets/{outlet}/quote` with the chosen lines → `{"screen":"REVIEW","data":{lines, subtotal_label, total_label, …}}` |
+| `data_exchange` from `REVIEW` | `POST /online/outlets/{outlet}/orders` `{tenant_id, idempotency_key = flow_token, phone (from token), name, pickup_at?, note?, lines}` → terminal `{"screen":"SUCCESS","data":{"extension_message_response":{"params":{flow_token, ref}}}}` |
+
+Upstream (order-service) failures degrade to a friendly terminal screen, not a 500.
+
+**Chosen quantities** are read from `data` as `data["lines"] = [{item_id, qty}, …]` or
+`data["quantities"] = {item_id: qty}` (both accepted). The menu is dynamic, so `flows/order_flow.json`
+is intentionally minimal and refined on Meta — the endpoint protocol above is the stable contract.
+
+### Config / secrets / env
+
+- Secret `sg/notification-service/flow-keys` — RSA private key PEM (raw, or `{"private_key_pem":…}`);
+  env `SG_NOTIFY_FLOW_KEYS_SECRET_NAME`. Generated by `scripts/flow_setup.py` (public key → Meta).
+- `SG_ORDER_ONLINE_URL` — order-service HTTPS origin (e.g. `https://orders.sgtvl.rest`).
+- `SG_ORDER_FLOW_ID` — the published Meta Flow id (optional until the Flow is live).
+- CDK param `orderOnlineExecuteApiArn` — order-service `OnlineExecuteApiArn`; the stack grants this
+  service's role `execute-api:Invoke` on it.
+
+### Meta setup (run with `scripts/flow_setup.py`, by the operator)
+
+1. Generate the RSA keypair; upload the **public** key to Meta (business encryption public key);
+   store the **private** key in `sg/notification-service/flow-keys`.
+2. Create the Flow from `flows/order_flow.json`; set its endpoint URI to
+   `https://notify.sgtvl.rest/flows/order`; publish; note the `flow_id`.
+3. Set `SG_ORDER_FLOW_ID`, `SG_ORDER_ONLINE_URL` and the `orderOnlineExecuteApiArn` CDK param.

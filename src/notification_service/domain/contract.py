@@ -81,7 +81,23 @@ class ReadyMessage(_Msg):
     store_name: str = Field(min_length=1, max_length=200)
 
 
-QueueMessage = SendMessage | ConsentMessage | ReadyMessage
+class OrderStatusMessage(_Msg):
+    """A WhatsApp (online) order was accepted or rejected by staff; text the customer."""
+
+    v: Literal[1]
+    type: Literal["ORDER_STATUS"]
+    tenant_id: UUID
+    outlet_id: UUID | None = None
+    ticket_id: UUID
+    ref: str = Field(pattern=PICKUP_REF_FULL_RE, max_length=40)
+    phone: Phone = Field(pattern=E164_RE)
+    state: Literal["ACCEPTED", "REJECTED"]
+    ready_at: str | None = Field(default=None, max_length=40)
+    reason: str | None = Field(default=None, max_length=300)
+    store_name: str = Field(min_length=1, max_length=200)
+
+
+QueueMessage = SendMessage | ConsentMessage | ReadyMessage | OrderStatusMessage
 
 
 def parse_message(body: dict[str, Any]) -> QueueMessage:
@@ -91,4 +107,6 @@ def parse_message(body: dict[str, Any]) -> QueueMessage:
         return ConsentMessage.model_validate(body)
     if kind == "READY":
         return ReadyMessage.model_validate(body)
+    if kind == "ORDER_STATUS":
+        return OrderStatusMessage.model_validate(body)
     return SendMessage.model_validate(body)

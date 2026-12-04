@@ -19,13 +19,19 @@ from .meta_cloud import MetaCloudProvider
 @dataclass
 class SentRecord:
     to: str
-    kind: str  # "template" | "text"
+    kind: str  # "template" | "text" | "flow"
     template_name: str | None = None
     language: str | None = None
     params: list[str] | dict[str, str] = field(default_factory=list)
     buttons: list[Button] = field(default_factory=list)
     text: str | None = None
     provider_msg_id: str = ""
+    flow_id: str | None = None
+    flow_token: str | None = None
+    cta: str | None = None
+    screen: str | None = None
+    header: str | None = None
+    body: str | None = None
 
 
 class FakeProvider(MetaCloudProvider):
@@ -63,4 +69,31 @@ class FakeProvider(MetaCloudProvider):
     def send_text(self, to_e164: str, text: str) -> str:
         msg_id = self._next_id()
         self.sent.append(SentRecord(to_e164, "text", text=text, provider_msg_id=msg_id))
+        return msg_id
+
+    def send_flow(
+        self,
+        to_e164: str,
+        flow_id: str,
+        flow_token: str,
+        *,
+        cta: str,
+        screen: str,
+        header: str | None = None,
+        body: str | None = None,
+    ) -> str:
+        msg_id = self._next_id()
+        self.sent.append(
+            SentRecord(
+                to_e164,
+                "flow",
+                provider_msg_id=msg_id,
+                flow_id=flow_id,
+                flow_token=flow_token,
+                cta=cta,
+                screen=screen,
+                header=header,
+                body=body,
+            )
+        )
         return msg_id
