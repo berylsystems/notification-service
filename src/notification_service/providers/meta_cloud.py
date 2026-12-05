@@ -27,6 +27,7 @@ from ..domain.enums import MessageStatus, normalize_phone
 from .base import (
     Button,
     InboundMessage,
+    MediaTooLargeError,
     PermanentProviderError,
     StatusUpdate,
     TransientProviderError,
@@ -37,8 +38,12 @@ from .base import (
 
 # (url, body, headers) -> (http status, response body)
 Transport = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
+# (url, headers) -> (http status, response body) for media GETs (media lookup + binary download).
+MediaTransport = Callable[[str, dict[str, str]], tuple[int, bytes]]
 
 GRAPH_BASE = "https://graph.facebook.com"
+# WhatsApp images are capped well below this; we refuse anything larger than a payment screenshot.
+MAX_MEDIA_BYTES = 4 * 1024 * 1024
 _STATUS_MAP = {
     "sent": MessageStatus.SENT.value,
     "delivered": MessageStatus.DELIVERED.value,
@@ -66,6 +71,20 @@ def urllib_transport(timeout: float) -> Transport:
     return send
 
 
+def urllib_media_transport(timeout: float) -> MediaTransport:
+    def get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (Graph host)
+                return int(resp.status), bytes(resp.read())
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), bytes(exc.read() or b"")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TransientProviderError(f"network error: {type(exc).__name__}") from exc
+
+    return get
+
+
 def _header(headers: Mapping[str, str], name: str) -> str | None:
     lname = name.lower()
     for key, value in headers.items():
@@ -84,13 +103,20 @@ def _ts(raw: object) -> datetime:
 class MetaCloudProvider(WhatsAppProvider):
     name = "meta"
 
-    def __init__(self, config: Mapping[str, Any], transport: Transport) -> None:
+    def __init__(
+        self,
+        config: Mapping[str, Any],
+        transport: Transport,
+        *,
+        media_transport: MediaTransport | None = None,
+    ) -> None:
         self._token = str(config.get("access_token") or "")
         self._phone_number_id = str(config.get("phone_number_id") or "")
         self._app_secret = str(config.get("app_secret") or "").encode()
         self._verify_token = str(config.get("verify_token") or "")
         self._graph_version = str(config.get("graph_version") or "v21.0")
         self._transport = transport
+        self._media_transport = media_transport
 
     # ---- payloads (pure; tested against expected JSON) ----
 
@@ -283,17 +309,32 @@ class MetaCloudProvider(WhatsAppProvider):
                         error = f"{e0.get('code')}: {e0.get('title') or e0.get('message')}"[:300]
                     out.append(StatusUpdate(str(st["id"]), status, _ts(st.get("timestamp")), error))
                 for msg in value.get("messages") or []:
-                    text = self._inbound_text(msg)
                     if not msg.get("id") or not msg.get("from"):
                         continue
-                    out.append(
-                        InboundMessage(
-                            str(msg["id"]),
-                            normalize_phone(str(msg["from"])),
-                            text,
-                            _ts(msg.get("timestamp")),
+                    if msg.get("type") == "image":
+                        image = msg.get("image") or {}
+                        out.append(
+                            InboundMessage(
+                                str(msg["id"]),
+                                normalize_phone(str(msg["from"])),
+                                str(image.get("caption") or ""),
+                                _ts(msg.get("timestamp")),
+                                kind="image",
+                                media_id=str(image["id"]) if image.get("id") else None,
+                                media_mime=(
+                                    str(image["mime_type"]) if image.get("mime_type") else None
+                                ),
+                            )
                         )
-                    )
+                    else:
+                        out.append(
+                            InboundMessage(
+                                str(msg["id"]),
+                                normalize_phone(str(msg["from"])),
+                                self._inbound_text(msg),
+                                _ts(msg.get("timestamp")),
+                            )
+                        )
         return out
 
     @staticmethod
@@ -308,3 +349,32 @@ class MetaCloudProvider(WhatsAppProvider):
             reply = inter.get("button_reply") or inter.get("list_reply") or {}
             return str(reply.get("title") or "")
         return ""
+
+    # ---- media ----
+
+    def _media_get(self, url: str) -> tuple[int, bytes]:
+        if self._media_transport is None:
+            self._media_transport = urllib_media_transport(10.0)
+        return self._media_transport(url, {"Authorization": f"Bearer {self._token}"})
+
+    def download_media(self, media_id: str) -> tuple[str, bytes]:
+        """Two Graph GETs: resolve the media id to a short-lived URL (``{url, mime_type}``), then
+        fetch the bytes from it (both bearer-authenticated). Refuses anything over
+        :data:`MAX_MEDIA_BYTES`."""
+        status, raw = self._media_get(f"{GRAPH_BASE}/{self._graph_version}/{media_id}")
+        if not 200 <= status < 300:
+            raise PermanentProviderError(f"media lookup HTTP {status}")
+        try:
+            meta: dict[str, Any] = json.loads(raw or b"{}")
+        except ValueError as exc:
+            raise PermanentProviderError("media lookup returned non-JSON") from exc
+        url = str(meta.get("url") or "")
+        mime = str(meta.get("mime_type") or "application/octet-stream")
+        if not url:
+            raise PermanentProviderError("media lookup without a url")
+        status, data = self._media_get(url)
+        if not 200 <= status < 300:
+            raise PermanentProviderError(f"media download HTTP {status}")
+        if len(data) > MAX_MEDIA_BYTES:
+            raise MediaTooLargeError(f"media is {len(data)} bytes (max {MAX_MEDIA_BYTES})")
+        return mime, data

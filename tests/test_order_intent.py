@@ -82,6 +82,29 @@ def test_order_code_sends_link(engine: Any, provider: FakeProvider) -> None:
     assert ("order_link", (tenant, outlet, to)) in client.calls
 
 
+def test_chatter_sends_default_store_link(engine: Any, provider: FakeProvider) -> None:
+    # Any message that names no store (bare chatter) falls back to the default store (SGTVL) and
+    # gets an ordering link, instead of a "type your store code" prompt.
+    to = phone()
+    tenant, outlet = str(uuid4()), str(uuid4())
+    client = FakeOnlineClient(
+        stores=[
+            {
+                "tenant_id": tenant,
+                "outlet_id": outlet,
+                "store_name": "Spice Garden",
+                "code": "SGTVL",
+                "enabled": True,
+            }
+        ]
+    )
+    _apply(engine, provider, _inbound("hello there", to), client, None, order_mode="link")
+    texts = [r for r in provider.sent if r.kind == "text"]
+    assert len(texts) == 1 and "app.sgtvl.rest/order/" in (texts[0].text or "")
+    assert ("find_stores", "SGTVL") in client.calls
+    assert ("order_link", (tenant, outlet, to)) in client.calls
+
+
 def test_link_mode_closed_store(engine: Any, provider: FakeProvider) -> None:
     to = phone()
     client = FakeOnlineClient(

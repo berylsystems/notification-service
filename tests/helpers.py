@@ -331,9 +331,17 @@ class FakeOnlineClient(OnlineClient):
         quote: dict[str, Any] | None = None,
         order: dict[str, Any] | None = None,
         place_error: Exception | None = None,
+        payment_proof: dict[str, Any] | None = None,
+        payment_proof_error: Exception | None = None,
     ) -> None:
         self.stores = stores or []
         self.place_error = place_error
+        self.payment_proof_error = payment_proof_error
+        self._payment_proof = payment_proof or {
+            "ref": "SGTVL-99-000012",
+            "outlet_id": str(uuid4()),
+            "store_name": "Spice Garden",
+        }
         self._menu = menu or {
             "store": {"id": str(uuid4()), "name": "Spice Garden", "code": "SGTVL"},
             "channel_id": str(uuid4()),
@@ -417,6 +425,19 @@ class FakeOnlineClient(OnlineClient):
             raise self.place_error
         return self._order
 
+    def attach_payment_proof(
+        self, phone: str, content_type: str, image_b64: str
+    ) -> dict[str, Any]:
+        self.calls.append(
+            (
+                "attach_payment_proof",
+                {"phone": phone, "content_type": content_type, "image_b64": image_b64},
+            )
+        )
+        if self.payment_proof_error is not None:
+            raise self.payment_proof_error
+        return self._payment_proof
+
 
 def meta_status(provider_msg_id: str, status: str, ts: int = 1_763_200_000) -> dict[str, Any]:
     return {
@@ -466,6 +487,46 @@ def meta_inbound(
                                     "timestamp": str(ts if ts is not None else int(time.time())),
                                     "type": "text",
                                     "text": {"body": body},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def meta_inbound_image(
+    from_e164: str,
+    media_id: str,
+    mime: str = "image/jpeg",
+    msg_id: str | None = None,
+    *,
+    caption: str = "",
+    ts: int | None = None,
+) -> dict[str, Any]:
+    """An inbound ``image`` message webhook (a UPI payment screenshot)."""
+    image: dict[str, Any] = {"id": media_id, "mime_type": mime}
+    if caption:
+        image["caption"] = caption
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "messages": [
+                                {
+                                    "from": from_e164.lstrip("+"),
+                                    "id": msg_id or f"wamid.img.{uuid4().hex}",
+                                    "timestamp": str(ts if ts is not None else int(time.time())),
+                                    "type": "image",
+                                    "image": image,
                                 }
                             ],
                         },

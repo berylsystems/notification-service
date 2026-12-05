@@ -64,6 +64,14 @@ class OnlineClient(ABC):
         """``POST /online/outlets/{outlet_id}/orders`` -> ``{ticket_id, ref, device_bill_no,
         total}``. Idempotent on ``idempotency_key``."""
 
+    @abstractmethod
+    def attach_payment_proof(
+        self, phone: str, content_type: str, image_b64: str
+    ) -> dict[str, Any]:
+        """``POST /online/payment-proof {phone, content_type, image_b64}`` -> ``{ref, outlet_id,
+        store_name}`` for the sender's most recent PENDING WhatsApp order. Raises
+        :class:`OnlineClientError` with ``status=404`` when the phone has no pending order."""
+
 
 class SigV4OnlineClient(OnlineClient):
     def __init__(
@@ -177,5 +185,15 @@ class SigV4OnlineClient(OnlineClient):
                 "note": note,
                 "lines": lines,
             },
+        )
+        return out
+
+    def attach_payment_proof(
+        self, phone: str, content_type: str, image_b64: str
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = self._signed(
+            "POST",
+            "/online/payment-proof",
+            body={"phone": phone, "content_type": content_type, "image_b64": image_b64},
         )
         return out

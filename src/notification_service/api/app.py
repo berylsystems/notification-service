@@ -182,6 +182,7 @@ def webhook_receive(provider: str) -> dict[str, object]:
         flow_id=flow_id,
         flow_app_secret=flow_secret,
         order_mode=order_mode,
+        default_store_code=nset.default_store_code,
     )
     return WebhookAck(counts=counts).model_dump(mode="json")
 

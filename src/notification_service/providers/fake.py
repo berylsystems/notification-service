@@ -41,10 +41,22 @@ class FakeProvider(MetaCloudProvider):
         super().__init__(config or {}, transport=self._no_network)
         self.sent: list[SentRecord] = []
         self.fail_next: list[ProviderError] = []
+        # Canned media returned by ``download_media``; ``downloaded`` records the ids requested and
+        # ``fail_download`` scripts errors (push a ProviderError and the next download raises it).
+        self.media_content_type = "image/jpeg"
+        self.media_bytes = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+        self.downloaded: list[str] = []
+        self.fail_download: list[ProviderError] = []
 
     @staticmethod
     def _no_network(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
         raise AssertionError("FakeProvider never calls the network")
+
+    def download_media(self, media_id: str) -> tuple[str, bytes]:
+        self.downloaded.append(media_id)
+        if self.fail_download:
+            raise self.fail_download.pop(0)
+        return self.media_content_type, self.media_bytes
 
     def _next_id(self) -> str:
         if self.fail_next:

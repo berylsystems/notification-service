@@ -204,7 +204,7 @@ the template's quick-reply button) does the following:
 A message that is **order intent** — `Order <store code>` (`order sgtvl`), or a bare `order` /
 `menu` — starts ordering. `SG_ORDER_MODE` selects how: **`link`** (default) replies with a web
 order-page link, **`flow`** sends the in-WhatsApp Flow (see "Flow ordering (Phase 2)" below). Order
-of inbound checks is **STOP → pickup ref → order intent → ignore**.
+of inbound checks is **STOP → pickup ref → image (payment proof) → order intent → ignore**.
 
 **Link mode (default).** Resolve the store (`GET /online/stores?code=`, exactly one and `enabled`),
 mint a signed order link (`POST /online/outlets/{outlet}/order-link {tenant_id, phone}` → `{token,
@@ -225,6 +225,24 @@ pickup.`) does the following:
   ref texts the guest again. It doesn't send a second confirmation.
 - STOP wins: a STOP reply is never treated as a pickup request. Provider retries are
   de-duplicated. Any other text (no STOP, no ref) is ignored.
+
+An inbound **image** (`messages[].type == "image"`) is treated as a **UPI payment screenshot** for
+the sender's pending online order (pay-first ordering). The image caption, if any, is kept as the
+message text, so a caption of `STOP` still opts out and a caption quoting a pickup ref still records
+a pickup request (STOP and pickup ref are checked first). For an image that is neither:
+
+- The media is downloaded from the provider (Meta: `GET /{media_id}` → `{url, mime_type}`, then
+  `GET <url>`, both bearer-authenticated), capped at **4 MB** (larger → a gentle "resend" reply).
+- It is base64-encoded and sent to order-service `POST /online/payment-proof {phone, content_type,
+  image_b64}` (SigV4, IAM auth), which attaches it to the most recent `PENDING` WhatsApp order for
+  that phone and returns `{ref, outlet_id, store_name}`.
+  - **200** → `Got your payment for <ref> — we'll confirm your order shortly.`
+  - **404** (no pending order) → `We couldn't find a pending order for this number. Send *Order
+    <store code>* to start one, then pay and share the screenshot.`
+  - download-too-big / any other error → `Sorry, we couldn't read that image — please resend a
+    clear screenshot.` (best effort; logged).
+- De-duplicated on the provider message id (`inbound_event`), so a retried webhook attaches nothing
+  twice. If order-service's online client isn't configured, the image is ignored.
 
 ## Flow ordering (Phase 2): in-WhatsApp takeaway orders
 

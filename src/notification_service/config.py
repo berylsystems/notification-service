@@ -53,6 +53,9 @@ class NotifySettings(BaseSettings):
     order_flow_id: str | None = Field(default=None, validation_alias="SG_ORDER_FLOW_ID")
     # "link" = reply with a web order-page link (default); "flow" = send the in-chat WhatsApp Flow.
     order_mode: str = Field(default="link", validation_alias="SG_ORDER_MODE")
+    # Store code used when a WhatsApp message names none (shared number, one storefront for now):
+    # any unrecognised message gets this store's ordering link instead of a "type your code" prompt.
+    default_store_code: str = Field(default="SGTVL", validation_alias="SG_DEFAULT_STORE_CODE")
 
 
 @lru_cache

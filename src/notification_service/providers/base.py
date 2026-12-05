@@ -36,6 +36,10 @@ class PermanentProviderError(ProviderError):
     pass
 
 
+class MediaTooLargeError(ProviderError):
+    """An inbound media object exceeds the size this service will download."""
+
+
 class WebhookVerificationError(Exception):
     """Bad signature / verify token. The route answers 401/403 without detail."""
 
@@ -62,6 +66,12 @@ class InboundMessage:
     from_e164: str
     text: str
     at: datetime
+    # ``kind`` is ``"text"`` for ordinary replies (quick-reply buttons and interactive replies are
+    # surfaced as their text too); ``"image"`` for a photo, whose media is fetched with
+    # ``WhatsAppProvider.download_media(media_id)``. ``text`` then carries the image caption.
+    kind: str = "text"
+    media_id: str | None = None
+    media_mime: str | None = None
 
 
 WebhookEvent = StatusUpdate | InboundMessage
@@ -116,3 +126,9 @@ class WhatsAppProvider(ABC):
     @abstractmethod
     def parse_webhook(self, body: Any) -> list[WebhookEvent]:
         """Status updates and inbound messages in a verified webhook body."""
+
+    @abstractmethod
+    def download_media(self, media_id: str) -> tuple[str, bytes]:
+        """Fetch an inbound media object (e.g. a payment-screenshot image) by its id; returns
+        ``(content_type, raw_bytes)``. Raises :class:`MediaTooLargeError` when the object exceeds
+        the download limit, or a :class:`ProviderError` on a lookup/fetch failure."""

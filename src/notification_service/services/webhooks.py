@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 from typing import Any
 
@@ -50,8 +51,22 @@ PICKUP_CONFIRMATION = "Thanks! We'll message you here when order {ref} is ready.
 ORDER_NOT_READY = (
     "Online ordering isn't switched on yet. Please order at the counter — we'll be ready for you."
 )
-ORDER_NO_STORE = "Send *Order <your store code>* or scan the QR at the store to order."
+ORDER_NO_STORE = (
+    "Sorry, we couldn't start your order just now. Please try again shortly, or order at the "
+    "counter."
+)
+ORDER_LINK_TEXT = (
+    "For ordering{store}, tap here 👇\n{url}\n\n"
+    "Choose your items and place your order, then pay by UPI and send us the payment screenshot "
+    "here. This link works for about 24 hours."
+)
 ORDER_CLOSED = "Online ordering is closed right now. Please try again during opening hours."
+PAYMENT_PROOF_CONFIRMATION = "Got your payment for {ref} — we'll confirm your order shortly."
+PAYMENT_NO_PENDING = (
+    "We couldn't find a pending order for this number. Send *Order <store code>* to start one, "
+    "then pay and share the screenshot."
+)
+PAYMENT_UNREADABLE = "Sorry, we couldn't read that image — please resend a clear screenshot."
 
 # "order", "order sgtvl", "menu" — the whole message, so ordinary chatter never matches.
 ORDER_INTENT_RE = re.compile(
@@ -159,16 +174,18 @@ def apply_order_intent(
     flow_id: str | None,
     app_secret: bytes | None,
     order_mode: str = "link",
+    default_store_code: str = "SGTVL",
 ) -> None:
     """Resolve the store and start ordering: send a web order link (``order_mode="link"``) or the
-    in-chat Flow (``order_mode="flow"``), or a helpful text when something isn't ready."""
+    in-chat Flow (``order_mode="flow"``), or a helpful text when something isn't ready. A message
+    with no code falls back to the sender's recent store, then ``default_store_code``."""
     log = {"phone": mask_phone(msg.from_e164), "code": code, "mode": order_mode}
     flow_mode = order_mode == "flow"
     if online_client is None or (flow_mode and (not flow_id or not app_secret)):
         _best_effort_text(provider, msg.from_e164, ORDER_NOT_READY)
         logger.info("order intent, not configured", extra=log)
         return
-    resolved = code or _recent_store_code(engine, msg.from_e164)
+    resolved = code or _recent_store_code(engine, msg.from_e164) or default_store_code
     stores: list[dict[str, Any]] = []
     if resolved:
         try:
@@ -212,12 +229,9 @@ def apply_order_intent(
         _best_effort_text(provider, msg.from_e164, ORDER_NOT_READY)
         return
     url = str(link.get("url") or "")
-    intro = f"Order from {store_name}" if store_name else "Order takeaway"
+    store_suffix = f" from {store_name}" if store_name else ""
     _best_effort_text(
-        provider,
-        msg.from_e164,
-        f"{intro} 👇\n{url}\n\nTap to choose items and place your order. Pay at pickup. "
-        "This link works for about 24 hours.",
+        provider, msg.from_e164, ORDER_LINK_TEXT.format(store=store_suffix, url=url)
     )
     logger.info("order link sent", extra=log)
 
@@ -276,6 +290,43 @@ def apply_pickup_request(
     return True
 
 
+def apply_payment_proof(
+    engine: Engine,
+    provider: WhatsAppProvider,
+    msg: InboundMessage,
+    *,
+    online_client: OnlineClient,
+) -> None:
+    """Download the image the guest sent and attach it to their pending online order as the UPI
+    payment proof. Best effort: a download failure or an unexpected order-service error replies with
+    a gentle "resend" text; a 404 (no pending order) explains how to start one."""
+    log = {"phone": mask_phone(msg.from_e164)}
+    if msg.media_id is None:
+        logger.warning("payment image without media id", extra=log)
+        _best_effort_text(provider, msg.from_e164, PAYMENT_UNREADABLE)
+        return
+    try:
+        content_type, data = provider.download_media(msg.media_id)
+    except ProviderError as exc:
+        logger.warning("media download failed", extra={**log, "error": str(exc)[:200]})
+        _best_effort_text(provider, msg.from_e164, PAYMENT_UNREADABLE)
+        return
+    image_b64 = base64.b64encode(data).decode("ascii")
+    try:
+        result = online_client.attach_payment_proof(msg.from_e164, content_type, image_b64)
+    except OnlineClientError as exc:
+        if exc.status == 404:
+            _best_effort_text(provider, msg.from_e164, PAYMENT_NO_PENDING)
+            logger.info("payment proof, no pending order", extra=log)
+            return
+        logger.warning("payment proof attach failed", extra={**log, "error": str(exc)[:200]})
+        _best_effort_text(provider, msg.from_e164, PAYMENT_UNREADABLE)
+        return
+    ref = str(result.get("ref") or "")
+    _best_effort_text(provider, msg.from_e164, PAYMENT_PROOF_CONFIRMATION.format(ref=ref))
+    logger.info("payment proof attached", extra={**log, "ref": ref})
+
+
 def apply_inbound(
     engine: Engine,
     provider: WhatsAppProvider,
@@ -285,18 +336,34 @@ def apply_inbound(
     flow_id: str | None = None,
     flow_app_secret: bytes | None = None,
     order_mode: str = "link",
+    default_store_code: str = "SGTVL",
 ) -> int:
     """Returns the number of tenants opted out by this message.
 
-    Order of checks: STOP -> pickup ref -> order intent -> ignore."""
+    Order of checks: STOP -> pickup ref -> image (payment proof) -> order intent -> ignore."""
     if not is_stop(msg.text):
         ref = pickup_ref(msg.text)
         if ref is not None:
             if _first_time(engine, provider.name, msg.provider_msg_id):
                 apply_pickup_request(engine, provider, msg, ref)
             return 0
+        if msg.kind == "image":
+            # A photo is a UPI payment screenshot. Needs the order-service client; without it (not
+            # configured) we degrade like order intent and ignore it.
+            if online_client is not None and _first_time(
+                engine, provider.name, msg.provider_msg_id
+            ):
+                apply_payment_proof(engine, provider, msg, online_client=online_client)
+            return 0
+        # Ordering reply. With the order-service client available, ANY other text starts ordering:
+        # an explicit "Order <code>" uses that store; bare "order"/"menu" or ordinary chatter falls
+        # back to the sender's recent store or the default, so we reply with a link instead of
+        # asking for a code. Without the client (ordering not configured) we only answer an
+        # explicit order intent, so we don't reply to every message.
         intent, code = order_intent(msg.text)
-        if intent and _first_time(engine, provider.name, msg.provider_msg_id):
+        if (online_client is not None or intent) and _first_time(
+            engine, provider.name, msg.provider_msg_id
+        ):
             apply_order_intent(
                 engine,
                 provider,
@@ -306,6 +373,7 @@ def apply_inbound(
                 flow_id=flow_id,
                 app_secret=flow_app_secret,
                 order_mode=order_mode,
+                default_store_code=default_store_code,
             )
         return 0
     if not _first_time(engine, provider.name, msg.provider_msg_id):
@@ -339,6 +407,7 @@ def process(
     flow_id: str | None = None,
     flow_app_secret: bytes | None = None,
     order_mode: str = "link",
+    default_store_code: str = "SGTVL",
 ) -> dict[str, int]:
     counts = {"statuses": 0, "updated": 0, "inbound": 0, "opted_out": 0}
     for event in provider.parse_webhook(body):
@@ -355,5 +424,6 @@ def process(
                 flow_id=flow_id,
                 flow_app_secret=flow_app_secret,
                 order_mode=order_mode,
+                default_store_code=default_store_code,
             )
     return counts
